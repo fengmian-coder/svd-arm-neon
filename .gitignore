@@ -1,0 +1,8 @@
+main
+*.o
+*.e
+*.s
+*.out
+*.log
+.DS_Store
+.vscode/
