@@ -3,9 +3,16 @@
 #include "givens.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <pthread.h>
 #include <stdexcept>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace
 {
@@ -17,7 +24,145 @@ namespace
         int l;
         int r;
     };
+      static void one_block_step(Matrix &U, Matrix &B, Matrix &V, int l, int r);
+          static int get_svd_thread_count()
+    {
+        const char *env = std::getenv("SVD_NUM_THREADS");
+        if (env != nullptr)
+        {
+            int v = std::atoi(env);
+            if (v > 0)
+                return v;
+        }
 
+        env = std::getenv("OMP_NUM_THREADS");
+        if (env != nullptr)
+        {
+            int v = std::atoi(env);
+            if (v > 0)
+                return v;
+        }
+
+        return 1;
+    }
+
+    static void run_blocks_serial(Matrix &U, Matrix &B, Matrix &V, const std::vector<Block> &blocks)
+    {
+        for (int i = static_cast<int>(blocks.size()) - 1; i >= 0; --i)
+        {
+            if (blocks[i].r > blocks[i].l)
+            {
+                one_block_step(U, B, V, blocks[i].l, blocks[i].r);
+            }
+        }
+    }
+
+    struct PthreadBlockContext
+    {
+        Matrix *U;
+        Matrix *B;
+        Matrix *V;
+        const std::vector<Block> *blocks;
+        int next_index;
+        pthread_mutex_t mutex;
+    };
+
+    static void *pthread_block_worker(void *arg)
+    {
+        PthreadBlockContext *ctx = static_cast<PthreadBlockContext *>(arg);
+
+        while (true)
+        {
+            pthread_mutex_lock(&ctx->mutex);
+            int i = ctx->next_index;
+            --ctx->next_index;
+            pthread_mutex_unlock(&ctx->mutex);
+
+            if (i < 0)
+            {
+                break;
+            }
+
+            const Block &blk = (*(ctx->blocks))[i];
+            if (blk.r > blk.l)
+            {
+                one_block_step(*(ctx->U), *(ctx->B), *(ctx->V), blk.l, blk.r);
+            }
+        }
+
+        return nullptr;
+    }
+
+    static void run_blocks_pthread(Matrix &U, Matrix &B, Matrix &V, const std::vector<Block> &blocks)
+    {
+        int thread_count = get_svd_thread_count();
+        if (thread_count <= 1 || blocks.size() <= 1)
+        {
+            run_blocks_serial(U, B, V, blocks);
+            return;
+        }
+
+        if (thread_count > static_cast<int>(blocks.size()))
+        {
+            thread_count = static_cast<int>(blocks.size());
+        }
+
+        PthreadBlockContext ctx;
+        ctx.U = &U;
+        ctx.B = &B;
+        ctx.V = &V;
+        ctx.blocks = &blocks;
+        ctx.next_index = static_cast<int>(blocks.size()) - 1;
+        pthread_mutex_init(&ctx.mutex, nullptr);
+
+        std::vector<pthread_t> threads(thread_count);
+
+        for (int t = 0; t < thread_count; ++t)
+        {
+            pthread_create(&threads[t], nullptr, pthread_block_worker, &ctx);
+        }
+
+        for (int t = 0; t < thread_count; ++t)
+        {
+            pthread_join(threads[t], nullptr);
+        }
+
+        pthread_mutex_destroy(&ctx.mutex);
+    }
+
+    static void run_blocks_openmp(Matrix &U, Matrix &B, Matrix &V, const std::vector<Block> &blocks)
+    {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int i = static_cast<int>(blocks.size()) - 1; i >= 0; --i)
+        {
+            if (blocks[i].r > blocks[i].l)
+            {
+                one_block_step(U, B, V, blocks[i].l, blocks[i].r);
+            }
+        }
+#else
+        run_blocks_serial(U, B, V, blocks);
+#endif
+    }
+
+    static void run_blocks_parallel(Matrix &U, Matrix &B, Matrix &V, const std::vector<Block> &blocks)
+    {
+        const char *mode = std::getenv("SVD_PARALLEL_MODE");
+
+        if (mode != nullptr && std::strcmp(mode, "serial") == 0)
+        {
+            run_blocks_serial(U, B, V, blocks);
+        }
+        else if (mode != nullptr && std::strcmp(mode, "pthread") == 0)
+        {
+            run_blocks_pthread(U, B, V, blocks);
+        }
+        else
+        {
+            run_blocks_openmp(U, B, V, blocks);
+        }
+    }
     // 对矩阵 M 的两行 r0, r1 左乘 Givens 旋转 [c s; -s c]。
     // 即 M <- L * M，其中 L 只作用在第 r0/r1 两行上。
     // 这类逐元素线性组合很适合向量化，SIMD/多线程中你也可以顺手的事把他们做了。
@@ -356,14 +501,13 @@ bool gkh_svd_from_bidiagonal(Matrix &U, Matrix &B, Matrix &V, int max_iter, doub
             break;
         }
 
-        // 从右到左处理每个非平凡块，减少末端块对前面块的干扰。
-        for (int i = static_cast<int>(blocks.size()) - 1; i >= 0; --i)
-        {
-            if (blocks[i].r > blocks[i].l)
-            {
-                one_block_step(U, B, V, blocks[i].l, blocks[i].r);
-            }
-        }
+           // 从右到左处理每个非平凡块。
+        // 不同 active block 是由已经收敛的超对角元素切分出来的子问题，
+        // block 区间不重叠，因此可以在同一轮迭代内并行执行 one_block_step。
+        // SVD_PARALLEL_MODE=serial  使用串行版本；
+        // SVD_PARALLEL_MODE=openmp  使用 OpenMP dynamic 调度；
+        // SVD_PARALLEL_MODE=pthread 使用 pthread 动态任务队列。
+        run_blocks_parallel(U, B, V, blocks);
     }
 
     // 迭代结束后统一结构清理与标准化输出。

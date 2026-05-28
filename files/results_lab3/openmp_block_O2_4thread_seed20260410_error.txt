@@ -1,0 +1,12 @@
+[1] 23:24:26 [SUCCESS] master_ubss2
+[2] 23:24:26 [SUCCESS] master_ubss2
+[3] 23:24:26 [SUCCESS] master_ubss2
+[4] 23:24:26 [SUCCESS] master_ubss2
+
+Authorized users only. All activities may be monitored and reported.
+
+Authorized users only. All activities may be monitored and reported.
+[1] 23:24:27 [SUCCESS] master_ubss2
+[2] 23:24:27 [SUCCESS] master_ubss2
+[3] 23:24:27 [SUCCESS] master_ubss2
+[4] 23:24:27 [SUCCESS] master_ubss2
